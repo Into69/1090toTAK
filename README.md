@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="web/static/icons/icon-512.png" alt="1090toTAK icon" width="180"/>
+</p>
+
 # 1090toTAK
 
 ADS-B receiver gateway with a live web map and TAK (Team Awareness Kit) output. Receives Mode S/ADS-B data from a variety of sources and displays aircraft on a Leaflet map in real time, with optional forwarding to TAK servers via Cursor on Target (CoT).
