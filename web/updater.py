@@ -1,5 +1,6 @@
 """
-Peer update helper — compare local .py/.html files against a remote
+Peer update helper — compare local app files (.py/.html, plus static
+assets under web/static/) against a remote
 1090toTAK instance (or GitHub) and download changed files.
 """
 import hashlib
@@ -11,7 +12,22 @@ import logging
 log = logging.getLogger(__name__)
 
 _APP_DIR = os.path.normpath(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-_SKIP_DIRS = {"__pycache__", "venv", "env", ".git", "node_modules", ".claude", "tiles_cache"}
+_SKIP_DIRS = {"__pycache__", "venv", "env", ".git", "node_modules", ".claude", "tile_cache", "tiles_cache"}
+
+# Code files are synced from anywhere in the app tree. Static assets (icons,
+# manifest, service worker) are only synced from web/static/ so that tile
+# caches, databases and stray images elsewhere are never pulled in.
+_CODE_EXTS = (".py", ".html")
+_STATIC_PREFIX = "web/static/"
+_STATIC_EXTS = (".png", ".ico", ".svg", ".webmanifest", ".js", ".css")
+
+
+def is_update_file(rel_path: str) -> bool:
+    """True if rel_path (forward-slash, relative to app dir) is synced by the updater."""
+    rel = rel_path.replace("\\", "/")
+    if rel.endswith(_CODE_EXTS):
+        return True
+    return rel.startswith(_STATIC_PREFIX) and rel.endswith(_STATIC_EXTS)
 
 GITHUB_REPO = "Into69/1090toTAK"
 GITHUB_BRANCH = "main"
@@ -32,13 +48,13 @@ _state_lock = threading.Lock()
 # ---------------------------------------------------------------------------
 
 def app_files():
-    """Yield (rel_path, abs_path) for every .py/.html file in the app."""
+    """Yield (rel_path, abs_path) for every file the updater syncs."""
     for root, dirs, files in os.walk(_APP_DIR):
         dirs[:] = sorted(d for d in dirs if d not in _SKIP_DIRS and not d.startswith("."))
         for fn in sorted(files):
-            if fn.endswith(".py") or fn.endswith(".html"):
-                abs_path = os.path.join(root, fn)
-                rel = os.path.relpath(abs_path, _APP_DIR).replace("\\", "/")
+            abs_path = os.path.join(root, fn)
+            rel = os.path.relpath(abs_path, _APP_DIR).replace("\\", "/")
+            if is_update_file(rel):
                 yield rel, abs_path
 
 
@@ -68,12 +84,13 @@ def local_manifest_git() -> dict:
 
 
 def safe_abs_path(rel_path: str) -> str:
-    """Return abs path only if within APP_DIR and is .py/.html, else raise."""
+    """Return abs path only if within APP_DIR and is a synced file type, else raise."""
     abs_path = os.path.normpath(os.path.join(_APP_DIR, rel_path))
     if not (abs_path.startswith(_APP_DIR + os.sep) or abs_path == _APP_DIR):
         raise ValueError("path escapes app directory")
-    if not (abs_path.endswith(".py") or abs_path.endswith(".html")):
-        raise ValueError("only .py and .html files are served")
+    rel = os.path.relpath(abs_path, _APP_DIR).replace("\\", "/")
+    if not is_update_file(rel):
+        raise ValueError("file type not served by updater")
     return abs_path
 
 
@@ -171,7 +188,7 @@ def check_for_updates_github():
             if item.get("type") != "blob":
                 continue
             p = item["path"]
-            if p.endswith(".py") or p.endswith(".html"):
+            if is_update_file(p):
                 remote_files[p] = item["sha"]
 
         local = local_manifest_git()
