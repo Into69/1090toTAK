@@ -4745,6 +4745,7 @@ document.querySelector('a[href="#tab-location"]')
 // APP UPDATE
 // ============================================================
 let _updateFiles = [];
+let _updateMode = "files";   // "git" when the install is a git checkout updating from GitHub
 let _updateApplied = false;  // guard: prevent stale fetch resolving after download
 
 function _applyUpdateState(state) {
@@ -4775,6 +4776,7 @@ function _applyUpdateState(state) {
     if (statusText) statusText.textContent = state.error;
     return;
   }
+  if (state.mode) _updateMode = state.mode;
   if (state.available) {
     _updateFiles = (state.files || []).map(f => typeof f === "string" ? f : f.path);
     badge.className = "badge bg-warning text-dark";
@@ -4866,6 +4868,56 @@ function pullUpdate() {
 
   if (badge)      { badge.className = "badge bg-warning text-dark"; badge.textContent = "Updating…"; }
   if (statusText) statusText.textContent = `Updating ${_updateFiles.length} file(s)…`;
+
+  function finishOk() {
+    _updateApplied = true;
+    logLine("Update complete — restart required to apply changes.", "ok");
+    if (badge)      { badge.className = "badge bg-success"; badge.textContent = "Updated"; badge.dataset.tooltip = ""; }
+    if (statusText) statusText.textContent = "Update complete. Click Restart Now to apply.";
+    if (btnCheck)   btnCheck.style.display   = "none";
+    if (btnPull)    btnPull.style.display     = "none";
+    if (btnRestart) btnRestart.style.display  = "";
+  }
+  function finishErr(label) {
+    if (btnCheck) { btnCheck.disabled = false; }
+    if (btnPull)  { btnPull.disabled = false; }
+    if (badge)    { badge.className = "badge bg-danger"; badge.textContent = label; }
+  }
+
+  if (_updateMode === "git") {
+    // Git checkout: one atomic fetch + fast-forward on the server keeps the
+    // working tree in sync so `git pull` keeps working afterwards.
+    const gitPull = (force) => {
+      logLine(force ? "Backing up local changes and updating via git…" : "Updating via git (fetch + fast-forward)…");
+      return fetch("/api/update/git_pull", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({force}),
+      }).then(r => r.json()).then(res => {
+        if (res.ok) {
+          (res.files || []).forEach(p => logLine(`  → ${p}`));
+          if (res.repaired && res.repaired.length) logLine(`Re-synced ${res.repaired.length} file(s) left over from earlier file-based updates.`);
+          if (res.backup) logLine(`Local changes saved to ${res.backup}/`, "ok");
+          logLine(`${(res.from || "").slice(0, 7)} → ${(res.to || "").slice(0, 7)}`);
+          finishOk();
+          return;
+        }
+        logLine(`✗ ${res.error || "update failed"}`, "err");
+        const conflicts = res.conflicts || [];
+        conflicts.forEach(p => logLine(`    modified locally: ${p}`, "err"));
+        if (conflicts.length && !force &&
+            confirm(`${conflicts.length} file(s) have local changes that are not on GitHub:\n\n` +
+                    conflicts.join("\n") +
+                    `\n\nOverwrite them with the GitHub version? Copies will be saved to update_backup/.`)) {
+          return gitPull(true);
+        }
+        finishErr(conflicts.length ? "Local changes" : "Error");
+      }).catch(e => { logLine(`✗ ${e}`, "err"); finishErr("Error"); });
+    };
+    gitPull(false);
+    return;
+  }
+
   const pullSrcLabel = (document.getElementById("cfg-update-source")?.value === "github") ? "GitHub" : "update server";
   logLine(`Pulling ${_updateFiles.length} file(s) from ${pullSrcLabel}…`);
 

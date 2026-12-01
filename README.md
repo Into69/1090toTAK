@@ -15,7 +15,7 @@ ADS-B receiver gateway with a live web map and TAK (Team Awareness Kit) output. 
 - **Weather overlay** — RainViewer precipitation radar, NASA GIBS GOES-East IR satellite, and OpenWeatherMap layers, with automatic tile-retry on transient failures
 - **Spectrum display** — Real-time FFT spectrum canvas for RTL-SDR
 - **Sensor location** — Manual coordinates or live GPSD tracking
-- **App updates** — Pull updates from a peer instance or directly from GitHub
+- **App updates** — Pull updates from a peer instance or directly from GitHub. Git installs update through git (fetch + fast-forward), so `git pull` keeps working; locally edited files are backed up to `update_backup/` before being overwritten
 - **Hot-reload config** — All settings adjustable at runtime through the web UI
 
 ## Requirements
@@ -124,7 +124,8 @@ All options can also be set through the web UI settings panel and are persisted 
 | GET | `/api/stats` | Receiver status, TAK, system stats |
 | POST | `/api/config` | Update configuration (hot-reload) |
 | GET | `/api/update/check` | Check for available updates |
-| POST | `/api/update/pull` | Download updated files |
+| POST | `/api/update/pull` | Download updated files (non-git installs / peer source) |
+| POST | `/api/update/git_pull` | Update a git checkout from GitHub (`{"force": true}` overwrites local edits after backup) |
 | GET | `/data/aircraft.json` | dump1090-compatible output |
 
 ## Project Structure

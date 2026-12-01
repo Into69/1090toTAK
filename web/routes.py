@@ -550,9 +550,15 @@ def create_router(config: AppConfig, registry: AircraftRegistry, templates: Jinj
 
     @router.get("/api/update/check")
     def update_check():
-        from .updater import check_for_updates, check_for_updates_github, get_state
+        from .updater import (check_for_updates, check_for_updates_github,
+                              check_for_updates_git, is_git_checkout, get_state)
+        mode = "files"
         if config.update.source == "github":
-            changed = check_for_updates_github()
+            if is_git_checkout():
+                mode = "git"
+                changed = check_for_updates_git()
+            else:
+                changed = check_for_updates_github()
         else:
             host = config.update.host
             if not host:
@@ -560,20 +566,38 @@ def create_router(config: AppConfig, registry: AircraftRegistry, templates: Jinj
             changed = check_for_updates(host, config.update.port)
         if changed is None:
             s = get_state()
-            return {"available": False, "error": s.get("error"), **s}
-        return {"available": bool(changed), "files": changed, "total": len(changed)}
+            return {"available": False, "error": s.get("error"), "mode": mode, **s}
+        return {"available": bool(changed), "files": changed, "total": len(changed), "mode": mode}
+
+    @router.post("/api/update/git_pull")
+    async def update_git_pull(request: Request):
+        """Update a git checkout in one step (fetch + verified fast-forward).
+        Body: {"force": bool} — overwrite locally modified files after backing them up."""
+        from starlette.concurrency import run_in_threadpool
+        from .updater import apply_update_git, is_git_checkout
+        if config.update.source != "github" or not is_git_checkout():
+            return {"ok": False, "conflicts": [], "error": "git update requires GitHub source and a git checkout"}
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        return await run_in_threadpool(apply_update_git, bool(data.get("force")))
 
     @router.post("/api/update/pull")
     async def update_pull(request: Request):
         import os as _os
         import urllib.request as _urlreq
         import urllib.parse as _urlparse
-        from .updater import safe_abs_path, _fmt_error, GITHUB_REPO, GITHUB_BRANCH
+        from .updater import safe_abs_path, _fmt_error, GITHUB_REPO, GITHUB_BRANCH, is_git_checkout
         host = config.update.host
         port = config.update.port
         is_github = config.update.source == "github"
         if not is_github and not host:
             return {"ok": False, "error": "no update server configured"}
+        if is_github and is_git_checkout():
+            # Writing files individually would desync the git checkout.
+            msg = "this install is a git checkout — reload the page and use Update Now (git)"
+            return {"ok": False, "error": msg, "results": [{"path": "*", "ok": False, "error": msg}]}
         try:
             data = await request.json()
         except Exception:

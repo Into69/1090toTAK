@@ -12,7 +12,7 @@ import logging
 log = logging.getLogger(__name__)
 
 _APP_DIR = os.path.normpath(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-_SKIP_DIRS = {"__pycache__", "venv", "env", ".git", "node_modules", ".claude", "tile_cache", "tiles_cache"}
+_SKIP_DIRS = {"__pycache__", "venv", "env", ".git", "node_modules", ".claude", "tile_cache", "tiles_cache", "update_backup"}
 
 # Code files are synced from anywhere in the app tree. Static assets (icons,
 # manifest, service worker) are only synced from web/static/ so that tile
@@ -231,3 +231,207 @@ def download_file_github(rel_path: str) -> bytes:
 def get_state() -> dict:
     with _state_lock:
         return dict(_state)
+
+
+# ---------------------------------------------------------------------------
+# Git-based update (used when the app directory is a git checkout)
+#
+# Writing files one by one into a git checkout leaves the working tree out of
+# sync with HEAD (modified tracked files, untracked files that upstream also
+# adds), which makes a later `git pull` refuse to run. When the app is a git
+# clone we update through git instead: fetch, verify that any local drift is
+# identical to upstream content (i.e. left over from an earlier file-based
+# update), then move HEAD to origin/<branch> with `git reset --hard`.
+# Genuine local edits are reported as conflicts and only overwritten when the
+# caller passes force=True, after being backed up to update_backup/.
+# ---------------------------------------------------------------------------
+
+import shutil
+import subprocess
+
+GIT_REMOTE = "origin"
+_BACKUP_DIR = "update_backup"
+
+
+class GitUpdateError(Exception):
+    pass
+
+
+def _git(*args, check=True, timeout=60) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", _APP_DIR, *args],
+            capture_output=True, text=True, timeout=timeout,
+        )
+    except FileNotFoundError:
+        raise GitUpdateError("git is not installed")
+    except subprocess.TimeoutExpired:
+        raise GitUpdateError(f"git {args[0]} timed out")
+    if check and proc.returncode != 0:
+        msg = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
+        raise GitUpdateError(f"git {args[0]}: {msg}")
+    return proc.stdout
+
+
+def _lines(out: str):
+    return [l for l in out.splitlines() if l]
+
+
+def is_git_checkout() -> bool:
+    """True if the app directory is a usable git work tree."""
+    if not os.path.isdir(os.path.join(_APP_DIR, ".git")):
+        return False
+    try:
+        return _git("rev-parse", "--is-inside-work-tree").strip() == "true"
+    except GitUpdateError:
+        return False
+
+
+def _upstream_ref() -> str:
+    return f"{GIT_REMOTE}/{GITHUB_BRANCH}"
+
+
+def _git_fetch():
+    _git("fetch", "--quiet", GIT_REMOTE, GITHUB_BRANCH, timeout=120)
+
+
+def _same_as_upstream(path: str, upstream: str) -> bool:
+    # hash-object --path applies the same filters (e.g. CRLF) git itself uses
+    local = _git("hash-object", f"--path={path}", "--", path, check=False).strip()
+    remote = _git("rev-parse", "--verify", "--quiet", f"{upstream}:{path}", check=False).strip()
+    return bool(local) and local == remote
+
+
+def _local_drift(upstream: str):
+    """
+    Return (safe, conflicts): paths where the working tree differs from HEAD
+    in a way that `git reset --hard <upstream>` would overwrite.
+      safe      — working file already identical to upstream, or deleted locally
+      conflicts — working file content matches neither upstream nor HEAD
+    """
+    upstream_files = set(_lines(_git("ls-tree", "-r", "--name-only", upstream)))
+    safe, conflicts = [], []
+
+    # Tracked files changed vs HEAD (staged or unstaged)
+    for line in _lines(_git("diff", "--name-status", "--no-renames", "HEAD")):
+        status, path = line.split("\t", 1)
+        if status.startswith("D"):
+            safe.append(path)            # restoring a deleted file loses nothing
+        elif path in upstream_files and _same_as_upstream(path, upstream):
+            safe.append(path)
+        else:
+            conflicts.append(path)
+
+    # Untracked files that upstream now tracks (reset would overwrite them)
+    for path in _lines(_git("ls-files", "--others", "--exclude-standard")):
+        if path not in upstream_files:
+            continue                     # reset leaves these alone
+        if _same_as_upstream(path, upstream):
+            safe.append(path)
+        else:
+            conflicts.append(path)
+    return safe, conflicts
+
+
+def check_for_updates_git():
+    """
+    Fetch upstream and list files that differ between HEAD and upstream.
+    Returns list of changed dicts or None on error (same shape as the others).
+    """
+    with _state_lock:
+        _state["checking"] = True
+    try:
+        _git_fetch()
+        upstream = _upstream_ref()
+        head = _git("rev-parse", "HEAD").strip()
+        remote = _git("rev-parse", upstream).strip()
+        changed = []
+        if head != remote:
+            for line in _lines(_git("diff", "--name-status", "--no-renames", "HEAD", upstream)):
+                status, path = line.split("\t", 1)
+                changed.append({
+                    "path": path,
+                    "status": {"A": "new", "D": "deleted"}.get(status[0], "modified"),
+                })
+            if not changed:
+                # Upstream commits with no net file changes still need HEAD moved
+                changed.append({"path": "(git history only)", "status": "modified"})
+        with _state_lock:
+            _state.update(available=bool(changed), files=changed,
+                          last_check=time.time(), error=None, checking=False)
+        return changed
+    except GitUpdateError as e:
+        with _state_lock:
+            _state["error"] = str(e)
+            _state["checking"] = False
+        log.warning("Git update check failed: %s", e)
+        return None
+
+
+def apply_update_git(force: bool = False) -> dict:
+    """
+    Move the checkout to upstream. Returns:
+      {"ok": True, "from", "to", "files", "repaired", "backup"}
+      {"ok": False, "error", "conflicts"}   (conflicts may be empty)
+    """
+    try:
+        _git_fetch()
+        upstream = _upstream_ref()
+        head = _git("rev-parse", "HEAD").strip()
+        remote = _git("rev-parse", upstream).strip()
+
+        is_ancestor = subprocess.run(
+            ["git", "-C", _APP_DIR, "merge-base", "--is-ancestor", head, remote],
+            capture_output=True,
+        ).returncode == 0
+        if not is_ancestor:
+            return {"ok": False, "conflicts": [],
+                    "error": f"This install has local commits not on {upstream}; "
+                             f"update it manually with git."}
+
+        safe, conflicts = _local_drift(upstream)
+        backup = None
+        if conflicts:
+            if not force:
+                return {"ok": False, "conflicts": conflicts,
+                        "error": f"{len(conflicts)} locally modified file(s) differ from upstream"}
+            backup = _backup_files(conflicts)
+
+        files = _lines(_git("diff", "--name-only", "--no-renames", "HEAD", upstream))
+        _git("reset", "--hard", "--quiet", upstream)
+        log.info("Updated %s -> %s via git (%d files, %d drifted repaired, backup=%s)",
+                 head[:7], remote[:7], len(files), len(safe), backup)
+        with _state_lock:
+            _state.update(available=False, files=[], error=None)
+        return {"ok": True, "from": head, "to": remote, "files": files,
+                "repaired": safe, "backup": backup}
+    except GitUpdateError as e:
+        log.warning("Git update failed: %s", e)
+        return {"ok": False, "conflicts": [], "error": str(e)}
+
+
+def _exclude_backup_dir():
+    """Keep update_backup/ out of `git status` on this install."""
+    path = os.path.join(_APP_DIR, ".git", "info", "exclude")
+    entry = f"/{_BACKUP_DIR}/"
+    try:
+        existing = open(path, encoding="utf-8").read() if os.path.exists(path) else ""
+        if entry not in existing.splitlines():
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(("" if existing.endswith("\n") or not existing else "\n") + entry + "\n")
+    except OSError as e:
+        log.debug("Could not update git exclude: %s", e)
+
+
+def _backup_files(paths) -> str:
+    _exclude_backup_dir()
+    rel_dir = f"{_BACKUP_DIR}/{time.strftime('%Y%m%d-%H%M%S')}"
+    for p in paths:
+        src = os.path.join(_APP_DIR, p)
+        if not os.path.isfile(src):
+            continue
+        dst = os.path.join(_APP_DIR, rel_dir, p)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(src, dst)
+    return rel_dir
