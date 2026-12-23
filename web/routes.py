@@ -1,3 +1,4 @@
+import json
 import logging
 import math
 from pathlib import Path
@@ -427,6 +428,20 @@ def create_router(config: AppConfig, registry: AircraftRegistry, templates: Jinj
         if loc.lat == 0.0 and loc.lon == 0.0:
             return {"mode": loc.mode, "lat": None, "lon": None}
         return {"mode": loc.mode, "lat": loc.lat, "lon": loc.lon}
+
+    @router.get("/api/weather/frame/{source}")
+    def weather_frame(source: str):
+        """Current frame id for a weather source, so every client shows the same one."""
+        from .tile_proxy import current_weather_frame
+        try:
+            frame = current_weather_frame(source)
+        except ValueError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except Exception as e:
+            log.warning("Weather frame lookup failed for %s: %s", source, e)
+            raise HTTPException(status_code=502, detail="Weather data unavailable")
+        return Response(content=json.dumps({"frame": frame}), media_type="application/json",
+                        headers={"Cache-Control": "no-store"})
 
     @router.get("/tiles/weather/{source}/{frame}/{z}/{x}/{y}")
     def proxy_weather_tile(source: str, frame: str, z: int, x: int, y: int):
