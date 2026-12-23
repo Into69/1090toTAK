@@ -670,6 +670,20 @@ def create_router(config: AppConfig, registry: AircraftRegistry, templates: Jinj
             return {"icaos": []}
         return {"icaos": military_db.vvip_icaos()}
 
+    @router.get("/api/photo/{icao}")
+    def aircraft_photo(icao: str):
+        """Photo details for an aircraft; {"photo": null} when there is none."""
+        from .photo_lookup import lookup_photo
+        try:
+            photo = lookup_photo(icao)
+        except ValueError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except Exception as e:
+            log.warning("Photo lookup failed for %s: %s", icao, e)
+            raise HTTPException(status_code=502, detail="Photo lookup unavailable")
+        return Response(content=json.dumps({"photo": photo}), media_type="application/json",
+                        headers={"Cache-Control": "no-store"})
+
     @router.get("/api/aircraft_db/{icao}")
     def aircraft_db_lookup(icao: str):
         """Per-tail database record (registration, type, flags, optional desc).

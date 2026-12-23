@@ -2395,7 +2395,7 @@ function drawTrack() {
 }
 
 function fetchTrack(icao) {
-  fetch(`/api/history/${icao}`)
+  fetch(`/api/history/${icao}`, URGENT)
     .then(r => r.json())
     .then(pts => {
       if (selectedIcao !== icao) return;   // selection changed while loading
@@ -2428,19 +2428,23 @@ function selectAircraft(icao) {
 // ============================================================
 const photoCache = new Map();
 const PHOTO_CACHE_TTL = 3600000; // 1 hour
+// Browsers allow only a few connections per server, and map tiles can fill them
+// for seconds. Requests the user is waiting on go ahead of queued tiles.
+const URGENT = { priority: "high" };
 
+// The server does the Planespotters lookup and shares it between viewers
 async function fetchAircraftPhoto(icao) {
   const cached = photoCache.get(icao);
-  if (cached && Date.now() - cached.ts < PHOTO_CACHE_TTL) return cached.url;
+  if (cached && Date.now() - cached.ts < PHOTO_CACHE_TTL) return cached.photo;
   try {
-    const r = await fetch(`https://api.planespotters.net/pub/photos/hex/${icao}`);
-    const d = await r.json();
-    const p = d.photos?.[0];
-    const url = p?.thumbnail_large?.src ? { src: p.thumbnail_large.src, link: p.link, by: p.photographer } : null;
-    photoCache.set(icao, { url, ts: Date.now() });
-    return url;
+    const r = await fetch(`/api/photo/${encodeURIComponent(icao)}`, URGENT);
+    if (!r.ok) throw new Error(r.status);
+    const photo = (await r.json()).photo;
+    photoCache.set(icao, { photo, ts: Date.now() });
+    return photo;
   } catch {
-    photoCache.set(icao, { url: null, ts: Date.now() });
+    // Try again in 5 minutes rather than an hour
+    photoCache.set(icao, { photo: null, ts: Date.now() - PHOTO_CACHE_TTL + 300000 });
     return null;
   }
 }
@@ -2451,7 +2455,7 @@ function fetchAircraftDb(icao) {
   if (!icao) return Promise.resolve(null);
   const key = icao.toUpperCase();
   if (_aircraftDbCache.has(key)) return Promise.resolve(_aircraftDbCache.get(key));
-  return fetch(`/api/aircraft_db/${key}`)
+  return fetch(`/api/aircraft_db/${key}`, URGENT)
     .then(r => r.ok ? r.json() : null)
     .then(d => { _aircraftDbCache.set(key, d); return d; })
     .catch(() => { _aircraftDbCache.set(key, null); return null; });
