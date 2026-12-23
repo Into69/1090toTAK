@@ -4,12 +4,14 @@ Server-side tile proxy with disk cache.
 Tiles are fetched from upstream providers and stored under:
   tile_cache/<source>/<z>/<x>/<y>.<ext>
 
-The cache is permanent (no TTL) — map tiles don't change.
+Base map tiles are cached permanently (no TTL) — they don't change.
+Weather tiles are stored per time frame, and old frames are pruned automatically.
 """
 
 import itertools
 import logging
 import os
+import shutil
 import threading
 import time
 import urllib.request
@@ -72,6 +74,46 @@ _WEATHER_SOURCES = {"rv-radar", "rv-sat", "gibs"} | set(_OWM_LAYER_NAME)
 _OWM_COOLDOWN = 300.0  # seconds
 _owm_blocked_until = 0.0
 
+# Weather frames are superseded within 30 min; keep a few hours, then delete.
+_WEATHER_MAX_AGE = 3 * 3600.0      # seconds
+_WEATHER_PRUNE_INTERVAL = 600.0    # seconds between cleanup passes
+_next_weather_prune = 0.0
+_weather_prune_lock = threading.Lock()
+
+
+def prune_weather_cache() -> int:
+    """Delete weather frame directories older than _WEATHER_MAX_AGE. Returns count removed."""
+    cutoff = time.time() - _WEATHER_MAX_AGE
+    removed = 0
+    for source in _WEATHER_SOURCES:
+        root = os.path.join(CACHE_DIR, "weather", source)
+        try:
+            with os.scandir(root) as it:
+                frames = list(it)
+        except OSError:
+            continue  # source never used, or cache just cleared
+        for frame in frames:
+            try:
+                if frame.is_dir(follow_symlinks=False) and frame.stat().st_mtime < cutoff:
+                    shutil.rmtree(frame.path)
+                    removed += 1
+            except OSError as e:
+                log.warning("Could not remove old weather frame %s: %s", frame.path, e)
+    if removed:
+        log.info("Removed %d old weather frame(s) from tile cache", removed)
+    return removed
+
+
+def _maybe_prune_weather() -> None:
+    """Start a background cleanup pass if one is due."""
+    global _next_weather_prune
+    with _weather_prune_lock:
+        now = time.monotonic()
+        if _next_weather_prune and now < _next_weather_prune:
+            return
+        _next_weather_prune = now + _WEATHER_PRUNE_INTERVAL
+    threading.Thread(target=prune_weather_cache, name="weather-prune", daemon=True).start()
+
 
 def _weather_upstream(source: str, frame: str, z: int, x: int, y: int, owm_key: str = ""):
     if source == "rv-radar":
@@ -104,6 +146,8 @@ def fetch_weather_tile(source: str, frame: str, z: int, x: int, y: int, owm_key:
     # Frame must be a safe single path component to prevent traversal
     if not frame or len(frame) > 64 or not all(c.isalnum() or c in "-_" for c in frame):
         raise ValueError(f"Invalid frame: {frame!r}")
+
+    _maybe_prune_weather()
 
     cache_path = os.path.join(CACHE_DIR, "weather", source, frame, str(z), str(x), f"{y}.png")
     if os.path.exists(cache_path):
@@ -202,7 +246,6 @@ def cache_stats() -> dict:
 
 def clear_cache() -> dict:
     """Delete all cached tiles. Returns stats before deletion."""
-    import shutil
     stats = cache_stats()
     if os.path.isdir(CACHE_DIR):
         shutil.rmtree(CACHE_DIR)
