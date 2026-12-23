@@ -11,6 +11,7 @@ import itertools
 import logging
 import os
 import threading
+import time
 import urllib.request
 import urllib.error
 
@@ -67,6 +68,10 @@ _OWM_LAYER_NAME = {
 }
 _WEATHER_SOURCES = {"rv-radar", "rv-sat", "gibs"} | set(_OWM_LAYER_NAME)
 
+# After OpenWeatherMap answers 429 (quota exceeded), stop calling it for a while
+_OWM_COOLDOWN = 300.0  # seconds
+_owm_blocked_until = 0.0
+
 
 def _weather_upstream(source: str, frame: str, z: int, x: int, y: int, owm_key: str = ""):
     if source == "rv-radar":
@@ -109,10 +114,20 @@ def fetch_weather_tile(source: str, frame: str, z: int, x: int, y: int, owm_key:
     if url is None:
         raise ValueError(f"Source {source!r} requires an OpenWeatherMap API key")
 
+    global _owm_blocked_until
+    is_owm = source in _OWM_LAYER_NAME
+    if is_owm and time.monotonic() < _owm_blocked_until:
+        raise RuntimeError("OpenWeatherMap rate limit hit, backing off")
+
     req = urllib.request.Request(url, headers=_HEADERS)
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        data = resp.read()
-        ct = resp.headers.get("Content-Type", "image/png").split(";")[0].strip()
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = resp.read()
+            ct = resp.headers.get("Content-Type", "image/png").split(";")[0].strip()
+    except urllib.error.HTTPError as e:
+        if is_owm and e.code == 429:
+            _owm_blocked_until = time.monotonic() + _OWM_COOLDOWN
+        raise
 
     os.makedirs(os.path.dirname(cache_path), exist_ok=True)
     with open(cache_path, "wb") as f:

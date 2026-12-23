@@ -3820,17 +3820,21 @@ function _applyOwmTiles() {
     return;
   }
   // Server-side proxy reads the API key from config — no key in URL.
-  // Frame = 10-min bucket, so each new window gets a fresh disk-cache entry.
+  // Frame = 30-min bucket, so each new window gets a fresh disk-cache entry.
+  // Every uncached tile counts against the OWM account's API quota, so keep the
+  // tile count low: long bucket, capped native zoom, no off-screen buffer, no retries.
   const source = "owm-" + owmLayer.replace("_new", "");
-  const frame  = "b" + Math.floor(Date.now() / 600000);
+  const frame  = "b" + Math.floor(Date.now() / 1800000);
   const url = `/tiles/weather/${source}/${frame}/{z}/{x}/{y}`;
   weatherTileLayer = bufferedTileLayer(url, {
     opacity: weatherOpacity,
     maxZoom: 19,
+    maxNativeZoom: 6,    // upscale past z=6 instead of fetching more tiles
     attribution: '\u00a9 OpenWeatherMap',
     pane: "overlayPane",
     tileSize: 256,
-    tileBuffer: 2,
+    tileBuffer: 0,
+    maxRetries: 0,
     keepBuffer: 4,
   }).addTo(map);
   setWeatherStatus("ok", "Connected");
