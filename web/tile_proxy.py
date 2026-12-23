@@ -41,6 +41,8 @@ def _upstream(source: str, z: int, x: int, y: int):
         "google_hybrid":  (f"https://mt{_next_google_sub()}.google.com/vt/lyrs=y&x={x}&y={y}&z={z}", {}),
         "google_roads":   (f"https://mt{_next_google_sub()}.google.com/vt/lyrs=m&x={x}&y={y}&z={z}", {}),
         "google_terrain": (f"https://mt{_next_google_sub()}.google.com/vt/lyrs=p&x={x}&y={y}&z={z}", {}),
+        "esri_dark":      (f"https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}", {}),
+        "esri_dark_labels": (f"https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}", {}),
         "esri_street":    (f"https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}", {}),
         "esri_topo":      (f"https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}", {}),
         "esri_natgeo":    (f"https://server.arcgisonline.com/ArcGIS/rest/services/NatGeo_World_Map/MapServer/tile/{z}/{y}/{x}", {}),
