@@ -94,12 +94,20 @@ class BeastReceiver(AVRReceiver):
                 i += 1
                 continue
             data = unescaped[7:7 + data_len]   # skip 6-byte timestamp + 1-byte signal
-            if data_len in (7, 14):
+            if self.beast_sink and type_byte != 0x34:
+                try:
+                    self.beast_sink(bytes(data), bytes(unescaped[:6]), unescaped[6])
+                except Exception:
+                    pass
+            if type_byte in (0x32, 0x33):
                 hex_str = data.hex().upper()
                 self._parse_avr(f"*{hex_str};")
             i = j
 
         self._compact(buf, i)
+
+    def _forward_beast(self, msg: str) -> None:
+        """Already forwarded by _consume_beast, with its timestamp and signal level."""
 
     @staticmethod
     def _compact(buf: bytearray, keep_from: int) -> None:

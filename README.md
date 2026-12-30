@@ -116,6 +116,18 @@ All options can also be set through the web UI settings panel and are persisted 
 | RTL-SDR | `rtlsdr` | Direct via pyrtlsdr with Mode S preamble detection |
 | JSON API | `json` | External [readsb](https://github.com/wiedehopf/readsb) (recommended) or dump1090/tar1090 JSON feed |
 
+## Output Servers
+
+Enabled in the settings under **Servers**. Other programs connect to them over TCP.
+
+| Output | Default port | Works with |
+|--------|--------------|------------|
+| SBS | 30003 | Every source |
+| AVR raw | 30002 | `avr`, `beast`, `rtlsdr` |
+| Beast binary | 30005 | `avr`, `beast`, `rtlsdr` |
+
+With a single `beast` source, the Beast output keeps the original timestamps and signal levels. Otherwise the timestamps are empty, so it cannot be used for MLAT. If readsb runs on the same computer it already uses these ports: choose others.
+
 ## API Endpoints
 
 | Method | Endpoint | Description |
@@ -152,7 +164,7 @@ All options can also be set through the web UI settings panel and are persisted 
 │   ├── cot_builder.py   # Cursor on Target XML
 │   └── tak_sender.py    # UDP/multicast/TCP sender
 ├── servers/
-│   └── output_servers.py  # SBS/AVR re-broadcast servers
+│   └── output_servers.py  # SBS/AVR/Beast re-broadcast servers
 ├── location/
 │   └── gpsd_client.py   # GPSD integration
 └── web/

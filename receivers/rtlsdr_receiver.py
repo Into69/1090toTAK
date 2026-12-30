@@ -51,6 +51,7 @@ class RTLSDRReceiver(BaseReceiver):
         self._avr = AVRReceiver(*args, **kwargs)
         # Expose frame_sink so ServerManager can wire AVR output server
         self.frame_sink = None
+        self.beast_sink = None   # the same for the Beast output server
         # Latest spectrum: list of SPECTRUM_BINS dBFS floats (or empty)
         self.spectrum: list = []
         # Internal numpy array for EMA (avoids list→numpy conversion each callback)
@@ -240,6 +241,11 @@ class RTLSDRReceiver(BaseReceiver):
             if self.frame_sink:
                 try:
                     self.frame_sink(hex_str)
+                except Exception:
+                    pass
+            if self.beast_sink:
+                try:
+                    self.beast_sink(bytes.fromhex(hex_str))
                 except Exception:
                     pass
 

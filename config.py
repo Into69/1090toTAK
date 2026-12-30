@@ -78,6 +78,8 @@ class ServersConfig:
     sbs_port: int = 30003
     avr_enabled: bool = False
     avr_port: int = 30002
+    beast_enabled: bool = False
+    beast_port: int = 30005
 
 
 @dataclass

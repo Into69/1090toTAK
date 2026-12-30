@@ -309,6 +309,8 @@
     .dot-green { background: var(--ok); }
     .dot-red   { background: var(--bad); }
     .dot-yellow { background: var(--warn); }
+    /* Bootstrap's own colour is for light pages: unreadable here */
+    .modal .text-muted { color: var(--mut) !important; }
     .dot-grey  { background: #465666; }
 
     /* Signal quality popup */
@@ -803,6 +805,10 @@
   <div class="status-item" id="status-item-avr" data-tooltip="">
     <span class="dot dot-grey" id="dot-avr-out"></span>
     <span id="status-avr-out">AVR Output stopped</span>
+  </div>
+  <div class="status-item" id="status-item-beast" data-tooltip="">
+    <span class="dot dot-grey" id="dot-beast-out"></span>
+    <span id="status-beast-out">Beast Output stopped</span>
   </div>
   <div class="status-item" id="status-item-web" data-tooltip="">
     <span class="dot dot-grey" id="dot-web"></span>
@@ -1368,6 +1374,33 @@
                       </div>
                       <div class="col-12">
                         <small class="text-muted">Streams raw AVR hex frames (*HEX;). Only active when source is AVR Raw or Direct RTL-SDR.</small>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Beast Output Server -->
+              <div class="col-12">
+                <div class="card bg-dark border-secondary">
+                  <div class="card-header py-2 d-flex align-items-center justify-content-between">
+                    <span style="color:#8899aa"><i class="bi bi-broadcast me-2"></i>Beast Output Server</span>
+                    <span class="badge bg-secondary" id="beast-server-badge">Stopped</span>
+                  </div>
+                  <div class="card-body py-2">
+                    <div class="row g-2 align-items-center">
+                      <div class="col-auto">
+                        <div class="form-check form-switch mb-0">
+                          <input class="form-check-input" type="checkbox" id="cfg-beast-server-enabled"/>
+                          <label class="form-check-label" for="cfg-beast-server-enabled">Enable</label>
+                        </div>
+                      </div>
+                      <div class="col-md-4">
+                        <label class="form-label mb-1" style="font-size:0.8rem;">Port</label>
+                        <input type="number" class="form-control form-control-sm" id="cfg-beast-server-port" value="30005"/>
+                      </div>
+                      <div class="col-12">
+                        <small class="text-muted">Streams Beast binary frames for readsb, tar1090 and feeders. Needs a Beast, AVR Raw or Direct RTL-SDR source. Choose another port if readsb already uses 30005 on this computer.</small>
                       </div>
                     </div>
                   </div>
@@ -3184,39 +3217,27 @@ setInterval(() => {
       }
       // Output server badges
       if (s.servers) {
-        const sbsSrv = s.servers.sbs;
-        const avrSrv = s.servers.avr;
-        const sbsBadge = document.getElementById("sbs-server-badge");
-        const avrBadge = document.getElementById("avr-server-badge");
-        if (sbsBadge) {
-          sbsBadge.className = "badge " + (sbsSrv.enabled ? "bg-success" : "bg-secondary");
-          sbsBadge.textContent = sbsSrv.enabled
-            ? `Listening :${sbsSrv.port} (${sbsSrv.clients} client${sbsSrv.clients !== 1 ? "s" : ""})`
-            : "Stopped";
+        for (const [key, name] of [["sbs", "SBS"], ["avr", "AVR"], ["beast", "Beast"]]) {
+          const srv = s.servers[key];
+          if (!srv) continue;
+          const clients = `(${srv.clients} client${srv.clients !== 1 ? "s" : ""})`;
+          // The port is open, but the current source has no raw messages to send
+          const noData = srv.enabled && srv.source_ok === false;
+          const badge = document.getElementById(`${key}-server-badge`);
+          if (badge) {
+            badge.className = "badge " + (srv.error ? "bg-danger" : noData ? "bg-warning text-dark" : srv.enabled ? "bg-success" : "bg-secondary");
+            badge.textContent = srv.error ? srv.error
+              : noData ? `Listening :${srv.port}, but this source has no raw messages`
+              : srv.enabled ? `Listening :${srv.port} ${clients}` : "Stopped";
+          }
+          const dot  = document.getElementById(`dot-${key}-out`);
+          const lbl  = document.getElementById(`status-${key}-out`);
+          const item = document.getElementById(`status-item-${key}`);
+          if (dot) dot.className = "dot " + (srv.error ? "dot-red" : noData ? "dot-yellow" : srv.enabled ? "dot-green" : "dot-grey");
+          if (lbl) lbl.textContent = srv.error ? `${name} Output failed`
+            : srv.enabled ? `${name} Output :${srv.port} ${noData ? "(no data)" : clients}` : `${name} Output stopped`;
+          if (item) item.dataset.tooltip = srv.error || buildClientTooltip(srv);
         }
-        if (avrBadge) {
-          avrBadge.className = "badge " + (avrSrv.enabled ? "bg-success" : "bg-secondary");
-          avrBadge.textContent = avrSrv.enabled
-            ? `Listening :${avrSrv.port} (${avrSrv.clients} client${avrSrv.clients !== 1 ? "s" : ""})`
-            : "Stopped";
-        }
-        // Status bar dots + labels
-        const sbsDot = document.getElementById("dot-sbs-out");
-        const sbsLbl = document.getElementById("status-sbs-out");
-        const avrDot = document.getElementById("dot-avr-out");
-        const avrLbl = document.getElementById("status-avr-out");
-        const sbsItem = document.getElementById("status-item-sbs");
-        const avrItem = document.getElementById("status-item-avr");
-        if (sbsDot) sbsDot.className = "dot " + (sbsSrv.enabled ? "dot-green" : "dot-grey");
-        if (sbsLbl) sbsLbl.textContent = sbsSrv.enabled
-          ? `SBS Output :${sbsSrv.port} (${sbsSrv.clients} client${sbsSrv.clients !== 1 ? "s" : ""})`
-          : "SBS Output stopped";
-        if (sbsItem) sbsItem.dataset.tooltip = buildClientTooltip(sbsSrv);
-        if (avrDot) avrDot.className = "dot " + (avrSrv.enabled ? "dot-green" : "dot-grey");
-        if (avrLbl) avrLbl.textContent = avrSrv.enabled
-          ? `AVR Output :${avrSrv.port} (${avrSrv.clients} client${avrSrv.clients !== 1 ? "s" : ""})`
-          : "AVR Output stopped";
-        if (avrItem) avrItem.dataset.tooltip = buildClientTooltip(avrSrv);
       }
 
       // Web server client status
@@ -3366,6 +3387,8 @@ function loadSettingsForm(cfg) {
   document.getElementById("cfg-sbs-server-port").value      = cfg.servers?.sbs_port || 30003;
   document.getElementById("cfg-avr-server-enabled").checked = cfg.servers?.avr_enabled || false;
   document.getElementById("cfg-avr-server-port").value      = cfg.servers?.avr_port || 30002;
+  document.getElementById("cfg-beast-server-enabled").checked = cfg.servers?.beast_enabled || false;
+  document.getElementById("cfg-beast-server-port").value      = cfg.servers?.beast_port || 30005;
   document.getElementById("cfg-update-source").value = cfg.update?.source || "custom";
   document.getElementById("cfg-update-host").value = cfg.update?.host || "";
   document.getElementById("cfg-update-port").value = cfg.update?.port || 8080;
@@ -3683,6 +3706,8 @@ document.getElementById("save-settings-btn").addEventListener("click", () => {
       sbs_port:    parseInt(document.getElementById("cfg-sbs-server-port").value),
       avr_enabled: document.getElementById("cfg-avr-server-enabled").checked,
       avr_port:    parseInt(document.getElementById("cfg-avr-server-port").value),
+      beast_enabled: document.getElementById("cfg-beast-server-enabled").checked,
+      beast_port:    parseInt(document.getElementById("cfg-beast-server-port").value),
     },
     update: {
       source: document.getElementById("cfg-update-source").value,

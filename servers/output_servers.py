@@ -3,16 +3,19 @@ TCP output servers — re-broadcast decoded aircraft data to connected clients.
 
 SBSOutputServer : streams BaseStation/SBS MSG lines  (default port 30003)
 AVROutputServer : streams raw AVR hex frames *HEX;\n (default port 30002)
+BeastOutputServer : streams Beast binary frames      (default port 30005)
 
 SBS format is always available (generated from the aircraft registry).
 AVR format requires the active receiver to be an AVR/subprocess source;
 frames are forwarded via AVRReceiver.frame_sink.
+Beast works the same way via beast_sink, and also from a Beast source.
 """
 
 import socket
 import threading
 import time
 import logging
+import queue
 from datetime import datetime
 from typing import Optional
 
@@ -111,17 +114,23 @@ class _TCPOutputServer:
 
     def broadcast(self, line: str) -> None:
         """Send one line to every connected client; drop dead connections."""
-        data = (line + "\r\n").encode("ascii", errors="ignore")
+        self._send_all((line + "\r\n").encode("ascii", errors="ignore"))
+
+    def _send_all(self, data: bytes) -> None:
         dead = []
         with self._lock:
-            for entry in self._clients:
-                try:
-                    entry.sock.sendall(data)
-                    entry.last_ok = time.time()
-                except Exception:
-                    dead.append(entry)
+            clients = list(self._clients)
+        # Send without the lock: a stuck client takes up to _SEND_TIMEOUT
+        for entry in clients:
+            try:
+                entry.sock.sendall(data)
+                entry.last_ok = time.time()
+            except Exception:
+                dead.append(entry)
+        with self._lock:
             for entry in dead:
-                self._clients.remove(entry)
+                if entry in self._clients:   # the watchdog may have removed it
+                    self._clients.remove(entry)
                 try:
                     entry.sock.close()
                 except Exception:
@@ -318,6 +327,80 @@ class AVROutputServer(_TCPOutputServer):
 
 
 # ---------------------------------------------------------------------------
+# Beast binary output server
+# ---------------------------------------------------------------------------
+
+_BEAST_TYPE = {2: b"1", 7: b"2", 14: b"3"}   # Mode A/C, Mode S short, Mode S long
+_NO_TIMESTAMP = bytes(6)
+
+# An all-zero Mode A/C frame: what readsb sends as a heartbeat, ignored by clients.
+_BEAST_HEARTBEAT = b"\x1a1" + bytes(9)
+
+
+def encode_beast(data: bytes, timestamp: bytes = _NO_TIMESTAMP, signal: int = 0) -> bytes:
+    """Build one Beast frame, or b"" if `data` is not the length of a known message."""
+    kind = _BEAST_TYPE.get(len(data))
+    if kind is None:
+        return b""
+    body = timestamp + bytes((signal,)) + data
+    return b"\x1a" + kind + body.replace(b"\x1a", b"\x1a\x1a")
+
+
+class BeastOutputServer(_TCPOutputServer):
+    """
+    Streams Beast binary frames, pushed in real time by the active receiver.
+
+    Frames are queued and sent from a separate thread, so that a slow client
+    cannot hold up the receiver.
+    """
+
+    _QUEUE_FRAMES = 20000   # several seconds of very busy traffic
+    _HEARTBEAT_S = 10.0     # also finds clients that have gone away
+
+    def __init__(self, port: int):
+        super().__init__("Beast Output", port)
+        self._queue: queue.Queue = queue.Queue(maxsize=self._QUEUE_FRAMES)
+
+    def start(self) -> None:
+        super().start()
+        threading.Thread(
+            target=self._send_loop, daemon=True, name="Beast-Output-send"
+        ).start()
+
+    def push_frame(self, data: bytes, timestamp: bytes = _NO_TIMESTAMP, signal: int = 0) -> None:
+        """Queue one message. The timestamp stays zero ("none") if the source has none."""
+        if self.client_count == 0:
+            return
+        frame = encode_beast(data, timestamp, signal)
+        if frame:
+            try:
+                self._queue.put_nowait(frame)
+            except queue.Full:
+                pass   # clients are too slow: drop frames, never block the receiver
+
+    def push_frame_untimed(self, data: bytes, timestamp: bytes = _NO_TIMESTAMP, signal: int = 0) -> None:
+        """For several receivers at once: their clocks differ, which would mislead MLAT."""
+        self.push_frame(data, _NO_TIMESTAMP, signal)
+
+    def _send_loop(self) -> None:
+        last_sent = time.monotonic()
+        while not self._stop_event.is_set():
+            frames = []
+            try:
+                frames.append(self._queue.get(timeout=1.0))
+                while len(frames) < 500:
+                    frames.append(self._queue.get_nowait())
+            except queue.Empty:
+                pass
+            if frames:
+                self._send_all(b"".join(frames))
+                last_sent = time.monotonic()
+            elif time.monotonic() - last_sent >= self._HEARTBEAT_S:
+                self._send_all(_BEAST_HEARTBEAT)
+                last_sent = time.monotonic()
+
+
+# ---------------------------------------------------------------------------
 # Server manager — lifecycle tied to config
 # ---------------------------------------------------------------------------
 
@@ -330,6 +413,33 @@ class ServerManager:
         self._receiver = receiver
         self._sbs: Optional[SBSOutputServer] = None
         self._avr: Optional[AVROutputServer] = None
+        self._beast: Optional[BeastOutputServer] = None
+        self._errors: dict = {}   # server name -> why it could not start
+
+    def _start(self, name: str, server: _TCPOutputServer):
+        """Start a server. Returns None if its port is taken, so that the app keeps running."""
+        self._errors.pop(name, None)
+        try:
+            server.start()
+            return server
+        except (OSError, OverflowError) as e:
+            server.stop()
+            self._errors[name] = f"Port {server.port} unavailable: {getattr(e, 'strerror', None) or e}"
+            log.error("%s output: %s", name.upper(), self._errors[name])
+            return None
+
+    def _active_receivers(self) -> list:
+        """The running receivers, resolved through (Multi)ReceiverManager if needed."""
+        many = getattr(self._receiver, "_receivers", None)
+        if isinstance(many, dict):
+            return list(many.values())
+        active = getattr(self._receiver, "receiver", self._receiver)
+        return [active] if active else []
+
+    def _attach(self, attribute: str, sink) -> None:
+        for receiver in self._active_receivers():
+            if hasattr(receiver, attribute):
+                setattr(receiver, attribute, sink)
 
     def apply(self) -> None:
         """Reconcile running servers with current config."""
@@ -340,9 +450,9 @@ class ServerManager:
             if self._sbs is None or self._sbs.port != cfg.sbs_port:
                 if self._sbs:
                     self._sbs.stop()
-                self._sbs = SBSOutputServer(cfg.sbs_port, self._registry)
-                self._sbs.start()
+                self._sbs = self._start("sbs", SBSOutputServer(cfg.sbs_port, self._registry))
         else:
+            self._errors.pop("sbs", None)
             if self._sbs:
                 self._sbs.stop()
                 self._sbs = None
@@ -352,25 +462,38 @@ class ServerManager:
             if self._avr is None or self._avr.port != cfg.avr_port:
                 if self._avr:
                     self._avr.stop()
-                self._avr = AVROutputServer(cfg.avr_port)
-                self._avr.start()
-            # Attach frame sink — resolve through ReceiverManager if needed
-            active = getattr(self._receiver, "receiver", self._receiver)
-            if active and hasattr(active, "frame_sink"):
-                active.frame_sink = self._avr.push_frame
+                self._avr = self._start("avr", AVROutputServer(cfg.avr_port))
         else:
+            self._errors.pop("avr", None)
             if self._avr:
                 self._avr.stop()
                 self._avr = None
-            active = getattr(self._receiver, "receiver", self._receiver)
-            if active and hasattr(active, "frame_sink"):
-                active.frame_sink = None
+        self._attach("frame_sink", self._avr.push_frame if self._avr else None)
+
+        # --- Beast server ---
+        if cfg.beast_enabled:
+            if self._beast is None or self._beast.port != cfg.beast_port:
+                if self._beast:
+                    self._beast.stop()
+                self._beast = self._start("beast", BeastOutputServer(cfg.beast_port))
+        else:
+            self._errors.pop("beast", None)
+            if self._beast:
+                self._beast.stop()
+                self._beast = None
+        sink = None
+        if self._beast:
+            several = len(self._active_receivers()) > 1
+            sink = self._beast.push_frame_untimed if several else self._beast.push_frame
+        self._attach("beast_sink", sink)
 
     def stop(self) -> None:
         if self._sbs:
             self._sbs.stop()
         if self._avr:
             self._avr.stop()
+        if self._beast:
+            self._beast.stop()
 
     def status(self) -> dict:
         return {
@@ -379,11 +502,22 @@ class ServerManager:
                 "port": self._config.servers.sbs_port,
                 "clients": self._sbs.client_count if self._sbs else 0,
                 "client_list": self._sbs.client_list if self._sbs else [],
+                "error": self._errors.get("sbs"),
             },
             "avr": {
                 "enabled": self._avr is not None,
                 "port": self._config.servers.avr_port,
                 "clients": self._avr.client_count if self._avr else 0,
                 "client_list": self._avr.client_list if self._avr else [],
+                "error": self._errors.get("avr"),
+            },
+            "beast": {
+                "enabled": self._beast is not None,
+                "port": self._config.servers.beast_port,
+                "clients": self._beast.client_count if self._beast else 0,
+                "client_list": self._beast.client_list if self._beast else [],
+                "error": self._errors.get("beast"),
+                # SBS and JSON sources deliver decoded data, not the messages themselves
+                "source_ok": any(hasattr(r, "beast_sink") for r in self._active_receivers()),
             },
         }

@@ -38,6 +38,8 @@ class AVRReceiver(BaseReceiver):
         self._cpr_buf: dict = {}
         # Optional callback(hex_str) — AVROutputServer hooks in here
         self.frame_sink = None
+        # Optional callback(data, timestamp, signal) — BeastOutputServer hooks in here
+        self.beast_sink = None
 
     def run(self) -> None:
         decoder = "pyModeS" if HAS_PYMODES else "built-in"
@@ -137,6 +139,7 @@ class AVRReceiver(BaseReceiver):
                 self.frame_sink(msg)
             except Exception:
                 pass
+        self._forward_beast(msg)
 
         try:
             df = pms.df(msg) if HAS_PYMODES else dec.df(msg)
@@ -197,6 +200,13 @@ class AVRReceiver(BaseReceiver):
 
         except Exception as e:
             log.warning("AVR decode error for %s: %s", raw[:30], e)
+
+    def _forward_beast(self, msg: str) -> None:
+        if self.beast_sink:
+            try:
+                self.beast_sink(bytes.fromhex(msg))
+            except Exception:
+                pass
 
     def _handle_position(self, icao: str, msg: str, tc: int) -> None:
         t = time.time()
