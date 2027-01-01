@@ -19,6 +19,8 @@ import queue
 from datetime import datetime
 from typing import Optional
 
+from applog import FailureLog, duration, explain_bind
+
 log = logging.getLogger(__name__)
 
 # Seconds to wait on a blocked send before treating the client as dead.
@@ -117,7 +119,7 @@ class _TCPOutputServer:
         self._send_all((line + "\r\n").encode("ascii", errors="ignore"))
 
     def _send_all(self, data: bytes) -> None:
-        dead = []
+        dead = []   # (client, why)
         with self._lock:
             clients = list(self._clients)
         # Send without the lock: a stuck client takes up to _SEND_TIMEOUT
@@ -125,20 +127,23 @@ class _TCPOutputServer:
             try:
                 entry.sock.sendall(data)
                 entry.last_ok = time.time()
-            except Exception:
-                dead.append(entry)
+            except socket.timeout:
+                dead.append((entry, f"did not read its data for {_SEND_TIMEOUT:.0f} s"))
+            except Exception as e:
+                dead.append((entry, getattr(e, "strerror", None) or str(e)))
         with self._lock:
-            for entry in dead:
+            for entry, _ in dead:
                 if entry in self._clients:   # the watchdog may have removed it
                     self._clients.remove(entry)
                 try:
                     entry.sock.close()
                 except Exception:
                     pass
-        if dead:
-            for entry in dead:
-                log.debug("%s: client %s disconnected (send failed)",
-                          self._name, entry.addr[0])
+        if self._stop_event.is_set():
+            return
+        for entry, why in dead:
+            log.info("%s: client %s:%d disconnected after %s (%s)", self._name, *entry.addr[:2],
+                     duration(time.time() - entry.connected_at), why)
 
     def _accept_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -148,7 +153,7 @@ class _TCPOutputServer:
                 entry = _ClientEntry(client_sock, addr)
                 with self._lock:
                     self._clients.append(entry)
-                log.debug("%s: client connected from %s:%d", self._name, addr[0], addr[1])
+                log.info("%s: client connected from %s:%d", self._name, addr[0], addr[1])
             except socket.timeout:
                 continue
             except Exception:
@@ -171,7 +176,7 @@ class _TCPOutputServer:
                     entry.sock.close()
                 except Exception:
                     pass
-                log.debug(
+                log.info(
                     "%s: client %s:%d timed out (idle %.0fs), disconnected",
                     self._name, entry.addr[0], entry.addr[1],
                     now - entry.last_ok,
@@ -215,7 +220,7 @@ class SBSOutputServer(_TCPOutputServer):
                 entry = _ClientEntry(client_sock, addr)
                 with self._lock:
                     self._clients.append(entry)
-                log.debug("%s: client connected from %s:%d", self._name, addr[0], addr[1])
+                log.info("%s: client connected from %s:%d", self._name, addr[0], addr[1])
                 threading.Thread(
                     target=self._send_snapshot, args=(entry,),
                     daemon=True
@@ -251,7 +256,7 @@ class SBSOutputServer(_TCPOutputServer):
                         if now - entry.last_ok > _IDLE_TIMEOUT / 2:
                             entry.last_ok = now
             except Exception as e:
-                log.debug("%s broadcast error: %s", self._name, e)
+                log.warning("%s: broadcast error: %s", self._name, e)
 
     def _aircraft_lines(self, ac) -> list:
         lines = []
@@ -360,6 +365,7 @@ class BeastOutputServer(_TCPOutputServer):
     def __init__(self, port: int):
         super().__init__("Beast Output", port)
         self._queue: queue.Queue = queue.Queue(maxsize=self._QUEUE_FRAMES)
+        self._overflow = FailureLog(log, self._name)
 
     def start(self) -> None:
         super().start()
@@ -376,7 +382,8 @@ class BeastOutputServer(_TCPOutputServer):
             try:
                 self._queue.put_nowait(frame)
             except queue.Full:
-                pass   # clients are too slow: drop frames, never block the receiver
+                # Drop frames, never block the receiver
+                self._overflow.fail("a client reads too slowly, messages are being dropped")
 
     def push_frame_untimed(self, data: bytes, timestamp: bytes = _NO_TIMESTAMP, signal: int = 0) -> None:
         """For several receivers at once: their clocks differ, which would mislead MLAT."""
@@ -394,6 +401,8 @@ class BeastOutputServer(_TCPOutputServer):
                 pass
             if frames:
                 self._send_all(b"".join(frames))
+                if self._queue.empty():
+                    self._overflow.ok("keeping up again")
                 last_sent = time.monotonic()
             elif time.monotonic() - last_sent >= self._HEARTBEAT_S:
                 self._send_all(_BEAST_HEARTBEAT)
@@ -424,7 +433,7 @@ class ServerManager:
             return server
         except (OSError, OverflowError) as e:
             server.stop()
-            self._errors[name] = f"Port {server.port} unavailable: {getattr(e, 'strerror', None) or e}"
+            self._errors[name] = explain_bind(e, server.port)
             log.error("%s output: %s", name.upper(), self._errors[name])
             return None
 
@@ -486,6 +495,11 @@ class ServerManager:
             several = len(self._active_receivers()) > 1
             sink = self._beast.push_frame_untimed if several else self._beast.push_frame
         self._attach("beast_sink", sink)
+
+    def errors(self) -> list:
+        """Enabled outputs that could not start, and why."""
+        names = {"sbs": "SBS", "avr": "AVR", "beast": "Beast"}
+        return [f"{names[name]} output: {why}" for name, why in self._errors.items()]
 
     def stop(self) -> None:
         if self._sbs:

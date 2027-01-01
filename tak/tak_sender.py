@@ -13,6 +13,7 @@ import time
 import logging
 from typing import Optional
 
+from applog import FailureLog, explain
 from aircraft.registry import AircraftRegistry
 from config import AppConfig, TAK_UDP, TAK_MULTICAST, TAK_TCP
 from .cot_builder import CotBuilder
@@ -29,6 +30,8 @@ class TAKSender:
         self._stop_event = threading.Event()
         self.sent_count = 0
         self.error_count = 0
+        self.last_error = ""
+        self._failure = FailureLog(log, "TAK")
         self._tcp_sock: Optional[socket.socket] = None
 
     def start(self) -> None:
@@ -67,9 +70,17 @@ class TAKSender:
                 cot = self.builder.build(ac, self.config.aircraft_ttl)
                 self._dispatch(cot)
                 self.sent_count += 1
+                self.last_error = ""
+                self._failure.ok("sending again")
+            except OSError as e:
+                # A network problem: the other aircraft would fail the same way
+                self.error_count += 1
+                self.last_error = explain(e, f"{self.config.tak.host}:{self.config.tak.port}")
+                self._failure.fail(self.last_error)
+                break
             except Exception as e:
                 self.error_count += 1
-                log.warning("TAK send error for %s: %s", ac.icao, e)
+                log.warning("TAK: could not build the message for %s: %s", ac.icao, e)
 
     def _dispatch(self, data: bytes) -> None:
         proto = self.config.tak.protocol
@@ -131,7 +142,7 @@ class TAKSender:
             return True, f"Sent via {cfg.protocol.upper()} to {cfg.host}:{cfg.port}"
         except Exception as e:
             log.warning("TAK single send error: %s", e)
-            return False, str(e)
+            return False, explain(e, f"{cfg.host}:{cfg.port}")
 
     def status(self) -> dict:
         return {
@@ -142,4 +153,5 @@ class TAKSender:
             "interval": self.config.tak.interval,
             "sent": self.sent_count,
             "errors": self.error_count,
+            "last_error": self.last_error if self.config.tak.enabled else "",
         }

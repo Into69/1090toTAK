@@ -144,10 +144,15 @@ class MultiReceiverManager:
         statuses = {}
         total_msgs = 0
         any_connected = False
+        errors = 0
+        problems = []
         for rx_id, rx in self._receivers.items():
             s = rx.status()
             statuses[rx_id] = s
             total_msgs += s.get("messages", 0)
+            errors += s.get("errors", 0)
+            if s.get("problem"):
+                problems.append(f"{rx_id}: {s['problem']}")
             if s.get("connected"):
                 any_connected = True
         # Return a combined status compatible with single-receiver API
@@ -155,6 +160,8 @@ class MultiReceiverManager:
         return {
             "connected": any_connected,
             "messages": total_msgs,
+            "errors": errors,
+            "problem": "; ".join(problems),
             "source": f"{len(self._receivers)} receivers" if len(self._receivers) > 1
                       else (first.status().get("source", "?") if first else "none"),
             "receivers": statuses,

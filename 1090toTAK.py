@@ -158,12 +158,11 @@ def main():
     args = parse_args()
 
     log_level = logging.DEBUG if args.debug else logging.INFO
-    logging.basicConfig(
-        level=log_level,
-        format="%(asctime)s %(levelname)-8s %(name)-20s %(message)s",
-        datefmt="%H:%M:%S",
-    )
+    import applog
+    applog.setup(log_level)
     log = logging.getLogger("main")
+    from version import __version__
+    log.info("1090toTAK %s starting (log file: %s)", __version__, applog.LOG_FILE)
 
     # ── Load config ──────────────────────────────────────────
     from config import load_config
@@ -222,6 +221,9 @@ def main():
     gpsd = GpsdClient(config)
     gpsd.start()
 
+    from health import HealthMonitor
+    HealthMonitor(receiver, gpsd).start()
+
     # ── Web server ────────────────────────────────────────────
     from web.server import create_app
     app = create_app(config, registry, tak_sender, receiver, server_manager, store, gpsd, military_db)
@@ -233,7 +235,8 @@ def main():
 
     import uvicorn
     try:
-        uvicorn.run(app, host=config.web.host, port=config.web.port, log_level="warning")
+        uvicorn.run(app, host=config.web.host, port=config.web.port, log_level="warning",
+                    log_config=None)   # None: its errors go to our log
     except KeyboardInterrupt:
         log.info("Shutting down...")
         receiver.stop()

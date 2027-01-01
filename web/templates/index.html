@@ -575,6 +575,13 @@
     #stats-cards .card { background: var(--bg-2) !important; border-color: var(--line) !important; border-radius: 10px; }
     #stats-top-aircraft td, #stats-modal thead th { background: transparent; }
     .toast { border-radius: 10px; }
+    #log-view { height: 50vh; overflow: auto; background: var(--bg-0); border: 1px solid var(--line-2);
+                border-radius: 8px; padding: 8px 10px; font: 0.75rem/1.5 ui-monospace, Consolas, monospace; }
+    #log-view div { white-space: pre-wrap; overflow-wrap: anywhere; }
+    #log-view .log-time { color: var(--mut); }
+    #log-view .log-warning { color: #ffc864; }
+    #log-view .log-error, #log-view .log-critical { color: #ff8585; }
+    #custom-tooltip .tt-problem { color: #ffc864; max-width: 340px; white-space: normal; }
     .btn-primary { background: var(--acc); border-color: var(--acc); color: #04121a; font-weight: 600; }
     .btn-primary:hover, .btn-primary:active { background: #6bd6f8 !important; border-color: #6bd6f8 !important; color: #04121a !important; }
     .btn-outline-primary { border-color: var(--acc); color: var(--acc); }
@@ -794,7 +801,7 @@
     <span class="dot dot-grey" id="dot-receiver"></span>
     <span id="status-receiver">Connecting...</span>
   </div>
-  <div class="status-item">
+  <div class="status-item" id="status-item-tak" data-tooltip="">
     <span class="dot dot-grey" id="dot-tak"></span>
     <span id="status-tak">TAK disabled</span>
   </div>
@@ -849,6 +856,7 @@
           <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#tab-servers">Servers</a></li>
           <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#tab-location">Location</a></li>
           <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#tab-alerts">Alerts</a></li>
+          <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#tab-logs">Logs</a></li>
         </ul>
 
         <div class="tab-content">
@@ -1654,6 +1662,20 @@
                 </button>
               </div>
             </div>
+          </div>
+
+          <div class="tab-pane fade" id="tab-logs">
+            <div class="d-flex gap-2 align-items-center mb-2">
+              <select class="form-select form-select-sm w-auto" id="log-level" aria-label="Which messages to show">
+                <option value="INFO">All messages</option>
+                <option value="WARNING">Warnings and errors</option>
+              </select>
+              <a class="btn btn-sm btn-outline-primary ms-auto" href="/api/logs/download">
+                <i class="bi bi-download me-1"></i>Download log file
+              </a>
+            </div>
+            <div id="log-view" tabindex="0" aria-label="Log messages"></div>
+            <div class="text-muted small mt-1" id="log-file"></div>
           </div>
 
         </div>
@@ -3153,13 +3175,26 @@ function buildClientTooltip(srv) {
   });
 })();
 
+// Show a problem once when it starts, not on every poll
+const _shownProblems = {};
+function announceProblem(key, text) {
+  if (text && !_shownProblems[key]) showToast(text, "warning");
+  _shownProblems[key] = !!text;
+}
+const problemRow = text => text ? `<div class="tt-row tt-problem">${esc(text)}</div>` : "";
+let _statsFailures = 0;
+
 // Poll stats every 3s — updates SBS receiver status + TAK status
 let lastSocketUpdate = Date.now();
 
 setInterval(() => {
   fetch("/api/stats")
-    .then(r => r.json())
+    .then(r => {
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return r.json();
+    })
     .then(s => {
+      _statsFailures = 0;
       // Actual receiver state
       if (s.receiver) {
         const conn    = s.receiver.connected;
@@ -3168,18 +3203,23 @@ setInterval(() => {
         const rej     = s.receiver.rejected || 0;
         const polls   = s.receiver.polls;
         const srcMap  = {
-          "sbs": "SBS", "avr": "AVR", "json": "JSON", "avr_subprocess": "rtl_adsb", "rtlsdr": "RTL-SDR"
+          "sbs": "SBS", "avr": "AVR", "json": "JSON", "avr_subprocess": "rtl_adsb", "rtlsdr": "RTL-SDR", "beast": "Beast"
         };
         const src = srcMap[s.receiver.source] || s.receiver.source || "Receiver";
         let label;
-        if (conn) {
-          label = `${src}: ${msgs} msg` + (errs ? ` (${errs} err)` : "");
+        const problem = s.receiver.problem || "";
+        if (conn && problem) {
+          label = `${src}: no messages`;
+        } else if (conn) {
+          label = `${src}: ${msgs} msg`;
         } else if (errs) {
           label = `${src}: Disconnected (${errs} retries)`;
         } else {
           label = `${src}: Connecting...`;
         }
         setReceiverStatus(conn, label);
+        if (conn && problem) document.getElementById("dot-receiver").className = "dot dot-yellow";
+        announceProblem("receiver", problem);
         // Show/hide the RTL-SDR bias-tee toggle depending on what the
         // receiver reports about the opened tuner. Only Blog V3/V4-style
         // tuners (R820T/R828D) with a librtlsdr that exports
@@ -3194,13 +3234,14 @@ setInterval(() => {
         if (rxItem) {
           let tt = "";
           if (s.receiver.url) {
-            tt += `<div class="tt-header">${s.receiver.url}</div>`;
+            tt += `<div class="tt-header">${esc(s.receiver.url)}</div>`;
           }
+          tt += problemRow(problem);
           const details = [];
           if (polls != null) details.push(`${polls.toLocaleString()} polls`);
-          details.push(`${msgs.toLocaleString()} aircraft updated`);
+          details.push(`${msgs.toLocaleString()} ${polls != null ? "aircraft updated" : "messages"}`);
           if (rej)  details.push(`${rej.toLocaleString()} no-field`);
-          if (errs) details.push(`${errs} poll errors`);
+          if (errs) details.push(polls != null ? `${errs} failed polls` : `${errs} failed or lost connections since the app started`);
           if (details.length) tt += details.map(d => `<div class="tt-row">${d}</div>`).join("");
           rxItem.dataset.tooltip = tt;
         }
@@ -3210,8 +3251,11 @@ setInterval(() => {
       const takLbl = document.getElementById("status-tak");
       if (s.tak) {
         const enabled = s.tak.enabled;
-        takDot.className = "dot " + (enabled ? "dot-green" : "dot-grey");
-        takLbl.textContent = enabled
+        const takError = s.tak.last_error || "";
+        takDot.className = "dot " + (takError ? "dot-red" : enabled ? "dot-green" : "dot-grey");
+        announceProblem("tak", takError && `TAK: ${takError}`);
+        document.getElementById("status-item-tak").dataset.tooltip = problemRow(takError);
+        takLbl.textContent = takError ? "TAK: sending failed" : enabled
           ? `TAK → ${s.tak.host}:${s.tak.port} (${s.tak.sent} sent)`
           : "TAK disabled";
       }
@@ -3236,7 +3280,7 @@ setInterval(() => {
           if (dot) dot.className = "dot " + (srv.error ? "dot-red" : noData ? "dot-yellow" : srv.enabled ? "dot-green" : "dot-grey");
           if (lbl) lbl.textContent = srv.error ? `${name} Output failed`
             : srv.enabled ? `${name} Output :${srv.port} ${noData ? "(no data)" : clients}` : `${name} Output stopped`;
-          if (item) item.dataset.tooltip = srv.error || buildClientTooltip(srv);
+          if (item) item.dataset.tooltip = problemRow(srv.error) || buildClientTooltip(srv);
         }
       }
 
@@ -3297,9 +3341,15 @@ setInterval(() => {
           const hasFix = loc.lat != null;
           if (locDot) locDot.className = "dot " + (hasFix ? "dot-green" : "dot-yellow");
           if (locLbl) locLbl.textContent = hasFix ? "Loc: GPSd (fix)" : "Loc: GPSd (no fix)";
+          announceProblem("gpsd", loc.problem);
           if (locItem) locItem.dataset.tooltip = hasFix
             ? `<div class="tt-header">GPSd Location</div><div class="tt-row">${loc.lat.toFixed(6)}, ${loc.lon.toFixed(6)}</div>`
             : '<div class="tt-header">GPSd</div><div class="tt-row">Waiting for fix…</div>';
+          if (loc.problem) {
+            if (locDot) locDot.className = "dot dot-yellow";
+            if (locLbl) locLbl.textContent = hasFix ? "Loc: GPSd (old position)" : "Loc: GPSd (no fix)";
+            if (locItem) locItem.dataset.tooltip += problemRow(loc.problem);
+          }
         } else if (loc && loc.mode === "receiver") {
           if (locDot) locDot.className = "dot dot-green";
           if (locLbl) locLbl.textContent = "Loc: Receiver";
@@ -3331,7 +3381,13 @@ setInterval(() => {
 
       // App Updates card — state only applied on explicit Check Now click
     })
-    .catch(() => {});
+    .catch(e => {
+      console.error("Status update failed:", e);
+      if (++_statsFailures < 2) return;   // ignore a single missed poll
+      setReceiverStatus(false, "1090toTAK is not answering");
+      document.getElementById("status-item-receiver").dataset.tooltip =
+        problemRow(`This page cannot reach the app (${e.message}). Is it still running?`);
+    });
 
   // REST fallback: if no socket update for >8s, poll /api/aircraft directly
   if (Date.now() - lastSocketUpdate > 8000) {
@@ -3776,14 +3832,50 @@ document.getElementById("save-settings-btn").addEventListener("click", () => {
       alertConfig = { ...payload.alerts, discord_webhook_set: !!(payload.alerts.discord_webhook || "").trim() };
       reloadMilitaryDbIcaos().then(() => refreshAllMarkers());
       reloadVvipDbIcaos();
-      showToast("Settings saved", "success");
+      if (d.warnings?.length) showToast(`Settings saved, but: ${d.warnings.join(". ")}`, "warning");
+      else showToast("Settings saved", "success");
     } else {
       gainSaving = false;
       showToast("Error: " + d.error, "danger");
     }
   })
-  .catch(() => { gainSaving = false; });
+  .catch(e => {
+    gainSaving = false;
+    console.error("Saving settings failed:", e);
+    showToast(`Settings could not be saved: ${e.message}`, "danger");
+  });
 });
+
+// ============================================================
+// LOG VIEWER (Settings → Logs)
+// ============================================================
+(() => {
+  const view = document.getElementById("log-view");
+  const level = document.getElementById("log-level");
+  const pane = document.getElementById("tab-logs");
+  let shown = "";
+
+  function refresh() {
+    fetch(`/api/logs?level=${level.value}`)
+      .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
+      .then(d => {
+        document.getElementById("log-file").textContent = `Full log on the server: ${d.file}`;
+        const html = d.records.map(r =>
+          `<div class="log-${esc(r.level.toLowerCase())}"><span class="log-time">${esc(new Date(r.time * 1000).toLocaleString())}</span> ${esc(r.level)} ${esc(r.source)}: ${esc(r.message)}</div>`
+        ).join("") || "<div>Nothing logged yet.</div>";
+        if (html === shown) return;
+        // Follow new lines, unless the user has scrolled up to read
+        const atEnd = !shown || view.scrollHeight - view.scrollTop - view.clientHeight < 30;
+        view.innerHTML = shown = html;
+        if (atEnd) view.scrollTop = view.scrollHeight;
+      })
+      .catch(e => { shown = ""; view.textContent = `The log could not be loaded: ${e.message}`; });
+  }
+
+  document.querySelector('[href="#tab-logs"]').addEventListener("shown.bs.tab", refresh);
+  level.addEventListener("change", () => { shown = ""; refresh(); });
+  setInterval(() => { if (pane.offsetParent) refresh(); }, 3000);
+})();
 
 // ============================================================
 // MAP TILE SELECTOR
@@ -3858,16 +3950,23 @@ document.getElementById("filter-input").addEventListener("input", e => {
 // ============================================================
 function showToast(msg, type = "info") {
   const el = document.createElement("div");
-  el.className = `toast align-items-center text-bg-${type} border-0 position-fixed bottom-0 end-0 m-3`;
-  el.style.zIndex = 9999;
+  el.className = `toast align-items-center text-bg-${type} border-0`;
   el.setAttribute("role", "alert");
   el.innerHTML = `
     <div class="d-flex">
-      <div class="toast-body">${msg}</div>
+      <div class="toast-body">${esc(msg)}</div>
       <button type="button" class="btn-close btn-close-white me-2 m-auto" data-bs-dismiss="toast"></button>
     </div>`;
-  document.body.appendChild(el);
-  const t = new bootstrap.Toast(el, { delay: 3000 });
+  let stack = document.getElementById("toast-stack");
+  if (!stack) {
+    stack = document.createElement("div");
+    stack.id = "toast-stack";
+    stack.className = "toast-container position-fixed bottom-0 end-0 p-3";
+    stack.style.zIndex = 9999;
+    document.body.appendChild(stack);
+  }
+  stack.appendChild(el);
+  const t = new bootstrap.Toast(el, { delay: type === "danger" || type === "warning" ? 10000 : 3000 });
   t.show();
   el.addEventListener("hidden.bs.toast", () => el.remove());
 }

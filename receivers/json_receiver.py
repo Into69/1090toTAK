@@ -17,6 +17,7 @@ import urllib.error
 import urllib.request
 from typing import Optional
 
+from applog import FailureLog, explain
 from .base import BaseReceiver
 
 log = logging.getLogger(__name__)
@@ -60,7 +61,7 @@ class JSONReceiver(BaseReceiver):
         self.poll_count: int = 0       # successful polls
         self._last_location_fetch: float = 0.0
         self._logged_connected: bool = False
-        self.last_error: str = ""
+        self._failure = FailureLog(log, "JSON")
         self.spectrum: list = []
         self._spectrum_center: int = 0
         self._spectrum_sample_rate: int = 0
@@ -83,21 +84,21 @@ class JSONReceiver(BaseReceiver):
                 if not self._logged_connected:
                     log.info("JSON: connected — polling http://%s:%d/data/aircraft.json", host, port)
                     self._logged_connected = True
-                self.last_error = ""
+                self._connection_ok()
             except Exception as e:
-                first_error = self.connected or not self.last_error
                 self.connected = False
                 self.error_count += 1
                 self._logged_connected = False
-                self.last_error = str(e)
-                if first_error:
-                    log.warning("JSON: poll error at http://%s:%d/data/aircraft.json: %s",
-                                self.config.receiver.host, self.config.receiver.json_port, e)
+                self.last_error = explain(e, self.target())
+                self._failure.fail(self.last_error)
             self._fetch_spectrum()
             # Periodically refresh receiver location
             if time.time() - self._last_location_fetch > self.LOCATION_REFRESH:
                 self._fetch_receiver_location()
             time.sleep(self.POLL_INTERVAL)
+
+    def target(self) -> str:
+        return f"{self.config.receiver.host}:{self.config.receiver.json_port}"
 
     def _fetch_receiver_location(self) -> None:
         self._last_location_fetch = time.time()
@@ -217,7 +218,6 @@ class JSONReceiver(BaseReceiver):
         s["url"]        = f"http://{self.config.receiver.host}:{self.config.receiver.json_port}/data/aircraft.json"
         s["polls"]      = self.poll_count
         s["rejected"]   = self.rejected_count
-        s["last_error"] = self.last_error
         if self.spectrum:
             s["sample_rate"] = self._spectrum_sample_rate
             s["frequency"]   = self._spectrum_center

@@ -33,12 +33,15 @@ class BeastReceiver(AVRReceiver):
     def run(self) -> None:
         self._reconnect_loop(self._connect_tcp_beast, "Beast")
 
+    def target(self) -> str:
+        return f"{self.config.receiver.host}:{self.config.receiver.beast_port}"
+
     def _connect_tcp_beast(self) -> None:
         host = self.config.receiver.host
         port = self.config.receiver.beast_port
         with socket.create_connection((host, port), timeout=10) as sock:
             sock.settimeout(30)
-            self.connected = True
+            self._connection_ok()
             log.info("Beast: connected to %s:%d", host, port)
             buf = bytearray()
             while not self.stopped() and not self._reconnect_event.is_set():
@@ -100,6 +103,7 @@ class BeastReceiver(AVRReceiver):
                 except Exception:
                     pass
             if type_byte in (0x32, 0x33):
+                self.mark_activity()
                 hex_str = data.hex().upper()
                 self._parse_avr(f"*{hex_str};")
             i = j
@@ -114,8 +118,3 @@ class BeastReceiver(AVRReceiver):
         """Drop bytes [0:keep_from) from buf in place."""
         if keep_from > 0:
             del buf[:keep_from]
-
-    def status(self) -> dict:
-        s = super().status()
-        s["url"] = f"tcp://{self.config.receiver.host}:{self.config.receiver.beast_port}"
-        return s

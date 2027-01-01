@@ -7,6 +7,7 @@ from fastapi import APIRouter, Request, Query, HTTPException
 from fastapi.responses import JSONResponse, FileResponse, Response
 from starlette.templating import Jinja2Templates
 
+from applog import FailureLog, LOG_FILE, explain, recent
 from config import AppConfig, update_config_from_dict, save_config, config_to_dict
 from aircraft.registry import AircraftRegistry
 from capabilities import HAS_RTLSDR, probe_gpsd
@@ -69,6 +70,19 @@ _web_dir = Path(__file__).parent
 def create_router(config: AppConfig, registry: AircraftRegistry, templates: Jinja2Templates, tak_sender=None, receiver=None, server_manager=None, store=None, gpsd_client=None, military_db=None):
 
     router = APIRouter()
+    tile_failures: dict = {}   # source -> FailureLog: one failure can affect many tiles
+
+    def tile_failed(source: str, e: Exception) -> None:
+        message = explain(e)
+        if getattr(e, "code", None) in (401, 403) and source.startswith("owm-"):
+            message = f"OpenWeatherMap refused the API key (HTTP {e.code}). Check it in the settings; new keys take a while to work"
+        elif getattr(e, "code", None) == 429:
+            message = "Too many requests (HTTP 429): the provider's limit is reached, pausing"
+        tile_failures.setdefault(source, FailureLog(log, f"Map tiles {source}")).fail(message)
+
+    def tile_ok(source: str) -> None:
+        if source in tile_failures:
+            tile_failures[source].ok("loading again")
 
     @router.get("/")
     def index(request: Request):
@@ -220,6 +234,8 @@ def create_router(config: AppConfig, registry: AircraftRegistry, templates: Jinj
                 stats["location"] = {"mode": "none"}
         else:
             stats["location"] = {"mode": loc.mode if loc.mode != LOCATION_NONE else "none"}
+        if gpsd_client and loc.mode == "gpsd":
+            stats["location"]["problem"] = gpsd_client.problem
         if _HAS_PSUTIL:
             proc = _psutil.Process()
             mem_info = proc.memory_info()
@@ -232,6 +248,20 @@ def create_router(config: AppConfig, registry: AircraftRegistry, templates: Jinj
             if proc_stats:
                 stats["system"] = proc_stats
         return stats
+
+    @router.get("/api/logs")
+    def get_logs(level: str = "INFO", limit: int = Query(300, ge=1, le=2000)):
+        """Latest log lines, oldest first."""
+        min_level = logging.getLevelName(level.upper())
+        if not isinstance(min_level, int):
+            raise HTTPException(status_code=400, detail=f"Unknown level {level}")
+        return {"file": LOG_FILE, "records": recent(min_level, limit)}
+
+    @router.get("/api/logs/download")
+    def download_log():
+        if not Path(LOG_FILE).is_file():
+            raise HTTPException(status_code=404, detail="There is no log file yet")
+        return FileResponse(LOG_FILE, media_type="text/plain", filename="1090toTAK.log")
 
     @router.get("/api/config")
     def get_config():
@@ -290,9 +320,10 @@ def create_router(config: AppConfig, registry: AircraftRegistry, templates: Jinj
                     if _os.path.exists(config.military_db.path):
                         military_db.load()
             log.info("Config updated and saved")
-            return {"ok": True, "config": config_to_dict(config)}
+            warnings = server_manager.errors() if server_manager and "servers" in data else []
+            return {"ok": True, "config": config_to_dict(config), "warnings": warnings}
         except Exception as e:
-            log.error("Config update error: %s", e)
+            log.exception("Settings could not be saved or applied")
             return JSONResponse({"error": str(e)}, status_code=500)
 
     @router.get("/api/rtlsdr/devices")
@@ -451,8 +482,9 @@ def create_router(config: AppConfig, registry: AircraftRegistry, templates: Jinj
         except ValueError as e:
             raise HTTPException(status_code=404, detail=str(e))
         except Exception as e:
-            log.warning("Weather tile fetch failed %s/%s/%d/%d/%d: %s", source, frame, z, x, y, e)
+            tile_failed(source, e)
             raise HTTPException(status_code=502, detail="Tile unavailable")
+        tile_ok(source)
         return Response(content=data, media_type=ct, headers={"Cache-Control": "public, max-age=600"})
 
     @router.get("/tiles/{source}/{z}/{x}/{y}")
@@ -463,8 +495,9 @@ def create_router(config: AppConfig, registry: AircraftRegistry, templates: Jinj
         except ValueError as e:
             raise HTTPException(status_code=404, detail=str(e))
         except Exception as e:
-            log.warning("Tile fetch failed %s/%d/%d/%d: %s", source, z, x, y, e)
+            tile_failed(source, e)
             raise HTTPException(status_code=502, detail="Tile unavailable")
+        tile_ok(source)
         return Response(content=data, media_type=ct, headers={"Cache-Control": "public, max-age=604800"})
 
     @router.get("/api/tiles/stats")
@@ -720,6 +753,8 @@ def create_router(config: AppConfig, registry: AircraftRegistry, templates: Jinj
         import sys as _sys
         import subprocess as _sp
         import threading as _th
+
+        log.info("Restart requested from the web UI")
 
         def _do_restart():
             import time as _t

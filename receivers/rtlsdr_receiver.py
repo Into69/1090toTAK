@@ -100,6 +100,7 @@ class RTLSDRReceiver(BaseReceiver):
     def run(self) -> None:
         if not HAS_RTLSDR:
             log.error("librtlsdr not found. Install: apt install librtlsdr-dev / brew install librtlsdr / place rtlsdr.dll on PATH")
+            self.last_error = "librtlsdr is not installed"
             return
         self._reconnect_loop(self._connect, "RTL-SDR")
 
@@ -108,7 +109,7 @@ class RTLSDRReceiver(BaseReceiver):
         try:
             sdr = RtlSdr(device_index=cfg.rtlsdr_device_index)
         except (IOError, OSError) as e:
-            log.warning("RTL-SDR open failed (%s) — attempting to release device", e)
+            log.debug("RTL-SDR open failed (%s) — attempting to release device", e)
             try:
                 from .rtlsdr_ctypes import try_release_rtlsdr
                 if try_release_rtlsdr():
@@ -152,7 +153,7 @@ class RTLSDRReceiver(BaseReceiver):
                  cfg.rtlsdr_device_index, tuner_label,
                  CENTER_FREQ / 1e6, gain_str, cfg.rtlsdr_ppm, bias_str)
         self._sdr = sdr
-        self.connected = True
+        self._connection_ok()
         try:
             sdr.read_samples_async(self._samples_callback, num_samples=131072)
             # read_samples_async returns after cancel_read_async() is called —
@@ -161,12 +162,11 @@ class RTLSDRReceiver(BaseReceiver):
                 return  # clean exit — no error count
             # Unexpected silent exit (USB dropout, buffer overflow, etc.) — let
             # _reconnect_loop handle backoff by re-raising.
-            raise RuntimeError("read_samples_async exited unexpectedly")
+            raise RuntimeError("The RTL-SDR stopped sending data: check its USB cable and power")
         except Exception as e:
             if self.stopped() or self._reconnect_event.is_set():
                 return  # deliberate — not a real error
-            log.error("RTL-SDR error: %s", e)
-            raise
+            raise   # _reconnect_loop logs it
         finally:
             self._sdr = None
             try:

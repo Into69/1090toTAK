@@ -135,12 +135,15 @@ class SBSReceiver(BaseReceiver):
     def run(self) -> None:
         self._reconnect_loop(self._connect, "SBS")
 
+    def target(self) -> str:
+        return f"{self.config.receiver.host}:{self.config.receiver.sbs_port}"
+
     def _connect(self) -> None:
         host = self.config.receiver.host
         port = self.config.receiver.sbs_port
         with socket.create_connection((host, port), timeout=10) as sock:
             sock.settimeout(30)
-            self.connected = True
+            self._connection_ok()
             log.info("SBS: connected to %s:%d", host, port)
             buf = ""
             logged_sample = False

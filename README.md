@@ -128,12 +128,20 @@ Enabled in the settings under **Servers**. Other programs connect to them over T
 
 With a single `beast` source, the Beast output keeps the original timestamps and signal levels. Otherwise the timestamps are empty, so it cannot be used for MLAT. If readsb runs on the same computer it already uses these ports: choose others.
 
+## Logs and troubleshooting
+
+Problems are shown in the status bar: hover over an item for the reason. The full log is in the settings under **Logs**, and on the server in `logs/1090toTAK.log` (5 files of 2 MB at most). API keys and webhook addresses are removed from it. Start with `--debug` for more detail.
+
+If the source is connected but sends nothing for 5 minutes, the status bar turns yellow. Either no aircraft are in range, or the radio behind readsb/dump1090 has stopped: check its USB cable, then restart that program.
+
 ## API Endpoints
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | GET | `/api/aircraft` | Current aircraft list |
 | GET | `/api/stats` | Receiver status, TAK, system stats |
+| GET | `/api/logs` | Latest log lines (`?level=WARNING&limit=300`) |
+| GET | `/api/logs/download` | Log file |
 | POST | `/api/config` | Update configuration (hot-reload) |
 | GET | `/api/update/check` | Check for available updates |
 | POST | `/api/update/pull` | Download updated files (non-git installs / peer source) |
@@ -146,6 +154,8 @@ With a single `beast` source, the Beast output keeps the original timestamps and
 1090toTAK/
 ├── 1090toTAK.py         # Entry point
 ├── config.py            # Configuration dataclasses and persistence
+├── applog.py            # Log file, log viewer data, readable error messages
+├── health.py            # Reports sources that are connected but silent
 ├── capabilities.py      # Runtime hardware detection
 ├── version.py           # Version string
 ├── aircraft/

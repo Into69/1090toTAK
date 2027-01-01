@@ -12,7 +12,7 @@ import logging
 log = logging.getLogger(__name__)
 
 _APP_DIR = os.path.normpath(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-_SKIP_DIRS = {"__pycache__", "venv", "env", ".git", "node_modules", ".claude", "tile_cache", "tiles_cache", "update_backup"}
+_SKIP_DIRS = {"__pycache__", "venv", "env", ".git", "node_modules", ".claude", "tile_cache", "tiles_cache", "update_backup", "logs"}
 
 # Code files are synced from anywhere in the app tree. Static assets (icons,
 # manifest, service worker) are only synced from web/static/ so that tile

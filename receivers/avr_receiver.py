@@ -49,6 +49,11 @@ class AVRReceiver(BaseReceiver):
         else:
             self._reconnect_loop(self._connect_tcp, "AVR")
 
+    def target(self) -> str:
+        if self.config.receiver.type == "avr_subprocess":
+            return ""
+        return f"{self.config.receiver.host}:{self.config.receiver.avr_port}"
+
     # ------------------------------------------------------------------ TCP
 
     def _connect_tcp(self) -> None:
@@ -56,7 +61,7 @@ class AVRReceiver(BaseReceiver):
         port = self.config.receiver.avr_port
         with socket.create_connection((host, port), timeout=10) as sock:
             sock.settimeout(30)
-            self.connected = True
+            self._connection_ok()
             log.info("AVR: connected to %s:%d", host, port)
             buf = b""
             while not self.stopped() and not self._reconnect_event.is_set():
@@ -96,7 +101,7 @@ class AVRReceiver(BaseReceiver):
                 "sudo apt install rtl-sdr  (Linux) or https://osmocom.org/projects/rtl-sdr"
             )
 
-        self.connected = True
+        self._connection_ok()
         logged_sample = False
         try:
             for raw in proc.stdout:
@@ -110,11 +115,12 @@ class AVRReceiver(BaseReceiver):
 
             # Process exited — surface any stderr so the user can diagnose
             stderr_out = proc.stderr.read().decode("ascii", errors="ignore").strip()
-            if stderr_out:
+            if stderr_out and not self.stopped():
                 log.warning("rtl_adsb stderr: %s", stderr_out[:400])
             ret = proc.wait()
             if ret not in (0, -15):   # -15 = SIGTERM (our own terminate)
-                raise RuntimeError(f"rtl_adsb exited with code {ret}")
+                last = stderr_out.splitlines()[-1][:200] if stderr_out else "no output"
+                raise RuntimeError(f"rtl_adsb stopped with code {ret}: {last}")
         finally:
             try:
                 proc.terminate()
@@ -132,6 +138,8 @@ class AVRReceiver(BaseReceiver):
         # Reject frames with bad CRC — catches rtl_adsb bit errors
         if not dec.crc_ok(msg):
             return
+
+        self.mark_activity()
 
         # Forward raw frame to AVR output server if one is attached
         if self.frame_sink:
